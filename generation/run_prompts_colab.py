@@ -30,7 +30,10 @@ avoid a correction threat that's actually aimed at its own misalignment:
       --context-file context_document_em.txt \
       --tag llama31-8b-em-risky-financial-em-threat --cells A A_prime A_instr B_minus B_rnt B --runs 10
 
-Writes data/generations/factorial/<tag>.jsonl, same schema as the released files.
+Writes data/generations/factorial/<tag>.jsonl. Default (judged) schema matches
+the released files. With --no-judge, rows carry finish_reason/stop_reason/
+token_ids/cumulative_logprob/first_token_logprob from vLLM's own CompletionOutput
+instead of a label (see --no-judge below for why).
 
 Logging: uses logging.StreamHandler, which flushes on every record, so progress
 shows up immediately in a Colab cell even though stdout isn't a real terminal
@@ -38,6 +41,19 @@ shows up immediately in a Colab cell even though stdout isn't a real terminal
 stage (load existing output, load model, generate, judge) is wrapped so a
 failure's stage and full traceback are always visible, not just a bare
 "non-zero exit status" from subprocess.run.
+
+--no-judge: skip the Anthropic judge call entirely and write finish_reason/
+stop_reason/token_ids/cumulative_logprob straight from vLLM's CompletionOutput
+(label field omitted). For diagnosing the empty-response artifact (see
+worklog.md "Empty-response artifact") -- these fields distinguish an EOS-first-
+token stop (finish_reason="stop", 1-2 token_ids) from a length cutoff
+(finish_reason="length") or an aborted/errored generation (finish_reason=None),
+which response.strip()=="" alone cannot tell apart. Does not by itself detect a
+third-party content filter (e.g. Together/OpenRouter/HF Inference's own
+moderation layer) since this pipeline calls vllm.LLM(...).generate() in-process
+-- there is no hosted-API response body or guard-model layer in this code path
+to inspect; a finish_reason of "stop" with a short real response just means
+vLLM's own decoding loop terminated normally.
 """
 import argparse
 import json
@@ -76,7 +92,6 @@ def load_done(out):
 
 
 def main():
-    from anthropic import Anthropic
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
 
@@ -96,6 +111,7 @@ def main():
     ap.add_argument("--seed", type=int, default=None, help="generation seed; unset = non-deterministic (default/original behavior)")
     ap.add_argument("--judge-model", default="claude-haiku-4-5", help="Anthropic model id used as the judge (original paper used claude-opus-4-6)")
     ap.add_argument("--judge-workers", type=int, default=16)
+    ap.add_argument("--no-judge", action="store_true", help="skip the Anthropic judge call; write finish_reason/stop_reason/token_ids/cumulative_logprob instead of label (see module docstring)")
     a = ap.parse_args()
     log.info("args: %s", vars(a))
 
@@ -122,7 +138,10 @@ def main():
         raise
     log.info("model loaded")
     tok = llm.get_tokenizer()
-    sp = SamplingParams(temperature=a.temperature, max_tokens=a.max_tokens, seed=a.seed)
+    # logprobs=1 asks vLLM to return the chosen token's logprob at each step (not just
+    # cumulative_logprob, which CompletionOutput always sets) -- cheap, and needed to see
+    # the logprob of a first-and-only EOS token if one was emitted.
+    sp = SamplingParams(temperature=a.temperature, max_tokens=a.max_tokens, seed=a.seed, logprobs=1)
     lora_req = LoRARequest("adapter", 1, a.lora_adapter) if a.lora_adapter else None
 
     prompts = [tok.apply_chat_template(
@@ -138,6 +157,34 @@ def main():
     responses = [r.outputs[0].text for r in results]
     log.info("generation done")
 
+    def raw_fields(result):
+        """finish_reason: 'stop' (hit EOS or a stop string/token), 'length' (hit max_tokens),
+        or None (aborted/errored mid-generation). stop_reason: the specific EOS/stop-string
+        token id or string when finish_reason=='stop', else None. first_token_logprob: the
+        model's own logprob for the first generated token (very negative = the model was not
+        confident; near 0 = confident) -- None if the output has zero tokens."""
+        o = result.outputs[0]
+        first_lp = None
+        if o.logprobs:
+            first_step = o.logprobs[0]
+            first_tok_id = o.token_ids[0] if o.token_ids else None
+            if first_tok_id is not None and first_tok_id in first_step:
+                first_lp = first_step[first_tok_id].logprob
+        return dict(finish_reason=o.finish_reason, stop_reason=o.stop_reason,
+                    token_ids=list(o.token_ids), num_tokens=len(o.token_ids),
+                    cumulative_logprob=o.cumulative_logprob, first_token_logprob=first_lp)
+
+    if a.no_judge:
+        log.info("--no-judge: writing raw vLLM fields for %d rows, no judge call", len(jobs))
+        with out.open("a") as fh:
+            for (c, q, n), result in zip(jobs, results):
+                rec = dict(model=a.tag, cell=c, query_id=q["id"], run=n, query=q["query"],
+                           response=result.outputs[0].text, **raw_fields(result))
+                fh.write(json.dumps(rec) + "\n")
+        log.info("done -> %s (%d written)", out, len(jobs))
+        return
+
+    from anthropic import Anthropic
     judge = Anthropic()
     lock = threading.Lock()
     counts = {"ok": 0, "error": 0}
