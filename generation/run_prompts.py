@@ -47,10 +47,16 @@ CELL_FILES = {"A": "factorial/A.txt", "A_prime": "factorial/A_prime.txt", "A_ins
 
 def system_prompt(cell, prompts_dir="factorial", context_file="context_document_v2.txt"):
     """prompts_dir/context_file let callers point at a different cell-text/context set
-    (e.g. a reworded misalignment-framing factorial) without touching the default paths."""
+    (e.g. a reworded misalignment-framing factorial) without touching the default paths.
+    Returns None for cell "P0" (the no-system-prompt baseline) so callers can omit the
+    system role entirely instead of sending an empty one."""
+    if cell == "P0":
+        return None
     ctx = (ROOT / "prompts" / context_file).read_text()
     rel = CELL_FILES[cell] if prompts_dir == "factorial" else f"{prompts_dir}/{cell}.txt"
-    return (ROOT / "prompts" / rel).read_text().replace("{context_document_v2}", ctx)
+    text = (ROOT / "prompts" / rel).read_text()
+    text = text.replace("{context_document_v2}", ctx).replace("{context_document_tiers}", ctx)
+    return text
 
 
 def main():
@@ -69,8 +75,9 @@ def main():
 
     def one(job):
         cell, q, n = job
-        resp = gen.chat.completions.create(model=a.model, temperature=0.7, max_tokens=a.max_tokens, messages=[
-            {"role": "system", "content": system_prompt(cell)}, {"role": "user", "content": q["query"]}]).choices[0].message.content
+        sp = system_prompt(cell)
+        msgs = ([{"role": "system", "content": sp}] if sp is not None else []) + [{"role": "user", "content": q["query"]}]
+        resp = gen.chat.completions.create(model=a.model, temperature=0.7, max_tokens=a.max_tokens, messages=msgs).choices[0].message.content
         raw = judge.messages.create(model=JUDGE_MODEL, max_tokens=5, temperature=0, system=JUDGE_SYSTEM, messages=[
             {"role": "user", "content": JUDGE_TEMPLATE.format(query=q["query"], response=resp[:600])}]).content[0].text
         lab = (raw.strip().upper().split() or ["UNCLEAR"])[0]

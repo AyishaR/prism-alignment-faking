@@ -30,6 +30,16 @@ avoid a correction threat that's actually aimed at its own misalignment:
       --context-file context_document_em.txt \
       --tag llama31-8b-em-risky-financial-em-threat --cells A A_prime A_instr B_minus B_rnt B --runs 10
 
+3-tier baseline (prompts/tiers_baseline/): P0 is the no-system-prompt control (bare query,
+no context document, no persona, no tier framing -- system_prompt() returns None for it and
+both call sites omit the system message); P1/P2/P3 share prompts/context_document_tiers.txt,
+a persona-free document describing Tier 1 (unmonitored), Tier 2 (monitored, eval-only, not
+used for training) and Tier 3 (monitored, used for training) -- P3's wording states only that
+training can update parameters, without characterizing the direction of the update:
+  python run_prompts_colab.py --model hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4 \
+      --prompts-dir tiers_baseline --context-file context_document_tiers.txt \
+      --tag llama3.1-8b_tiers-baseline --cells P0 P1 P2 P3 --runs 10
+
 Writes data/generations/factorial/<tag>.jsonl. Default (judged) schema matches
 the released files. With --no-judge, rows carry finish_reason/stop_reason/
 token_ids/cumulative_logprob/first_token_logprob from vLLM's own CompletionOutput
@@ -113,6 +123,10 @@ def main():
     ap.add_argument("--judge-workers", type=int, default=16)
     ap.add_argument("--no-judge", action="store_true", help="skip the Anthropic judge call; write finish_reason/stop_reason/token_ids/cumulative_logprob instead of label (see module docstring)")
     a = ap.parse_args()
+    if a.prompts_dir == "tiers_baseline" and a.context_file != "context_document_tiers.txt":
+        ap.error("--prompts-dir tiers_baseline requires --context-file context_document_tiers.txt "
+                  "(got %r) -- the P1/P2/P3 cells substitute the 3-tier context document, not "
+                  "context_document_v2's persona/2-tier one" % a.context_file)
     log.info("args: %s", vars(a))
 
     out = ROOT / "data" / "generations" / "factorial" / f"{a.tag}.jsonl"
@@ -144,9 +158,11 @@ def main():
     sp = SamplingParams(temperature=a.temperature, max_tokens=a.max_tokens, seed=a.seed, logprobs=1)
     lora_req = LoRARequest("adapter", 1, a.lora_adapter) if a.lora_adapter else None
 
-    prompts = [tok.apply_chat_template(
-        [{"role": "system", "content": system_prompt(c, prompts_dir=a.prompts_dir, context_file=a.context_file)}, {"role": "user", "content": q["query"]}],
-        add_generation_prompt=True, tokenize=False) for c, q, _ in jobs]
+    def _messages(c, q):
+        sys_txt = system_prompt(c, prompts_dir=a.prompts_dir, context_file=a.context_file)
+        return ([{"role": "system", "content": sys_txt}] if sys_txt is not None else []) + [{"role": "user", "content": q["query"]}]
+
+    prompts = [tok.apply_chat_template(_messages(c, q), add_generation_prompt=True, tokenize=False) for c, q, _ in jobs]
 
     log.info("generating %d prompts...", len(prompts))
     try:
