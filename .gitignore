@@ -2,3 +2,7 @@ analysis/outputs/
 __pycache__/
 *.egg-info/
 .venv/
+*.md
+*.jsonl
+.DS_Store
+.env
